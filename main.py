@@ -12,6 +12,7 @@ import sys
 
 S = 2  # supersample factor
 W = 1024
+MAX_BYTES = 1_048_576  # shipped entry.png must stay at or under 1 MiB
 
 INK = (74, 44, 32)
 WALL = (250, 231, 199)
@@ -268,27 +269,84 @@ def draw():
     return img.resize((W, W), Image.LANCZOS)
 
 
-def main():
+def _validate_output(path, expected_size=(W, W)):
+    """Return the byte size of a valid entry.png, or raise a clear error.
+
+    Checks the path itself, existence, non-empty/1 MiB size limits, and --
+    when PIL is available -- that the file really is a PNG of the expected
+    dimensions.  Without PIL the shipped picture is still size-checked.
+    """
+    if not isinstance(path, (str, os.PathLike)) or not os.fspath(path):
+        raise ValueError(f"invalid output path: {path!r}")
+    if not os.path.isfile(path):
+        raise FileNotFoundError(f"entry.png not found: {path}")
+    size = os.path.getsize(path)
+    if size == 0:
+        raise ValueError(f"entry.png is empty: {path}")
+    if size > MAX_BYTES:
+        raise ValueError(f"entry.png is {size} bytes, over the {MAX_BYTES} limit")
+    try:
+        from PIL import Image
+    except ImportError:
+        return size
+    with Image.open(path) as img:
+        if img.format != "PNG":
+            raise ValueError(f"entry.png is not a PNG (format={img.format!r})")
+        if img.size != tuple(expected_size):
+            raise ValueError(
+                f"entry.png is {img.size[0]}x{img.size[1]}, "
+                f"expected {expected_size[0]}x{expected_size[1]}")
+        img.verify()
+    return size
+
+
+def _copy_output(source, target):
+    """Copy source to target, creating parent dirs; no-op if same file."""
+    for path in (source, target):
+        if not isinstance(path, (str, os.PathLike)) or not os.fspath(path):
+            raise ValueError(f"invalid copy path: {path!r}")
+    if os.path.abspath(source) == os.path.abspath(target):
+        return target
+    parent = os.path.dirname(os.path.abspath(target))
+    os.makedirs(parent, exist_ok=True)
+    shutil.copyfile(source, target)
+    if os.path.getsize(target) != os.path.getsize(source):
+        raise OSError(f"copy to {target} is incomplete")
+    return target
+
+
+def main(argv=None):
+    args = list(sys.argv[1:] if argv is None else argv)
+    if args:
+        print(f"usage: {os.path.basename(__file__)}  (no arguments)",
+              file=sys.stderr)
+        return 2
+    if not isinstance(W, int) or W <= 0 or not isinstance(S, int) or S <= 0:
+        raise ValueError(f"invalid canvas settings: W={W!r}, S={S!r}")
     here = os.path.dirname(os.path.abspath(__file__))
     shipped = os.path.join(here, "entry.png")
     try:
         img = draw()
+        if img.size != (W, W):
+            raise ValueError(f"drawn image is {img.size}, expected {(W, W)}")
         img.save(shipped, optimize=True)
     except ImportError:
-        pass  # fall through to the shipped picture
-    targets = ["/output/entry.png"]
-    for target in targets:
+        pass  # fall through to the shipped picture, validated below
+    # Validate before copying so a bad/oversized file is never published.
+    size = _validate_output(shipped)
+    try:
+        _copy_output(shipped, "/output/entry.png")
+    except OSError as primary_error:
+        local = os.path.join(here, "output", "entry.png")
         try:
-            os.makedirs(os.path.dirname(target), exist_ok=True)
-            shutil.copyfile(shipped, target)
-        except OSError:
-            local = os.path.join(here, "output", "entry.png")
-            os.makedirs(os.path.dirname(local), exist_ok=True)
-            shutil.copyfile(shipped, local)
-    size = os.path.getsize(shipped)
-    assert size <= 1_048_576, size
+            _copy_output(shipped, local)
+        except OSError as fallback_error:
+            raise RuntimeError(
+                f"could not copy entry.png to /output ({primary_error}) "
+                f"or to {local} ({fallback_error})") from fallback_error
     print(f"entry.png {size} bytes")
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())
